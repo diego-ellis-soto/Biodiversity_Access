@@ -39,15 +39,28 @@ if (!exists("ISO_METRIC_DEFINITION_VERSION", inherits = TRUE)) {
 # This makes user and reference metrics mathematically identical at 100 m support.
 .iso_metric_cache <- new.env(parent = emptyenv())
 
+# TEMPORARY (grid-resolution testing): the grid ("100m", "500m" or "1km") that
+# isochrone metrics are counted on and ranked against. The app sets the option
+# from its "Grid resolution" toggles; every loader below reads the files of
+# that grid and caches them per grid.
+iso_grid_res <- function() getOption("bas.grid_res", "100m")
+
+# Path of one per-grid file in outputs/results/, e.g.
+# iso_results_file("grid_results", "gpkg") -> outputs/results/grid_results_100m.gpkg.
+# app.R defines an absolute-path version before this file is loaded.
+if (!exists("iso_results_file", inherits = TRUE)) {
+  iso_results_file <- function(stem, extension, grid_res = iso_grid_res()) {
+    file.path("outputs", "results", paste0(stem, "_", grid_res, ".", extension))
+  }
+}
+
 load_iso_metric_grid <- function() {
-  if (exists("grid", envir = .iso_metric_cache, inherits = FALSE)) {
-    return(get("grid", envir = .iso_metric_cache, inherits = FALSE))
+  cache_key <- paste0("grid_", iso_grid_res())
+  if (exists(cache_key, envir = .iso_metric_cache, inherits = FALSE)) {
+    return(get(cache_key, envir = .iso_metric_cache, inherits = FALSE))
   }
   
-  path <- Sys.getenv(
-    "ISO_METRIC_GRID_GPKG",
-    unset = file.path("outputs", "results", "grid_results_100m.gpkg")
-  )
+  path <- iso_results_file("grid_results", "gpkg")
   if (!file.exists(path)) {
     stop("Harmonized isochrone metrics require: ", path)
   }
@@ -59,7 +72,7 @@ load_iso_metric_grid <- function() {
   )
   missing <- setdiff(required, names(g))
   if (length(missing) > 0) {
-    stop("grid_results_100m.gpkg lacks required metric columns: ", paste(missing, collapse = ", "))
+    stop(basename(path), " lacks required metric columns: ", paste(missing, collapse = ", "))
   }
   
   gp <- sf::st_transform(g, ISO_METRIC_CRS)
@@ -83,15 +96,16 @@ load_iso_metric_grid <- function() {
         sf_ej_score = as.numeric(sf_ej_score)
       )
   )
-  assign("grid", out, envir = .iso_metric_cache)
+  assign(cache_key, out, envir = .iso_metric_cache)
   out
 }
 
 load_iso_species_cell_lookup <- function() {
-  if (exists("species", envir = .iso_metric_cache, inherits = FALSE)) {
-    return(get("species", envir = .iso_metric_cache, inherits = FALSE))
+  cache_key <- paste0("species_", iso_grid_res())
+  if (exists(cache_key, envir = .iso_metric_cache, inherits = FALSE)) {
+    return(get(cache_key, envir = .iso_metric_cache, inherits = FALSE))
   }
-  path <- file.path("outputs", "results", "gbif_cell_species_100m.rds")
+  path <- iso_results_file("gbif_cell_species", "rds")
   if (!file.exists(path)) {
     warning(
       "Missing ", path, ". Run corrected 03_compute_isochrone_basi.R before ",
@@ -105,15 +119,16 @@ load_iso_species_cell_lookup <- function() {
       stop("GBIF cell lookup definition version does not match the Shiny metric definition.")
     }
   }
-  assign("species", out, envir = .iso_metric_cache)
+  assign(cache_key, out, envir = .iso_metric_cache)
   out
 }
 
 load_iso_route_cell_lookup <- function() {
-  if (exists("routes", envir = .iso_metric_cache, inherits = FALSE)) {
-    return(get("routes", envir = .iso_metric_cache, inherits = FALSE))
+  cache_key <- paste0("routes_", iso_grid_res())
+  if (exists(cache_key, envir = .iso_metric_cache, inherits = FALSE)) {
+    return(get(cache_key, envir = .iso_metric_cache, inherits = FALSE))
   }
-  path <- file.path("outputs", "results", "muni_route_cells_100m.rds")
+  path <- iso_results_file("muni_route_cells", "rds")
   if (!file.exists(path)) {
     warning(
       "Missing ", path, ". Run corrected 03_compute_isochrone_basi.R before ",
@@ -127,7 +142,7 @@ load_iso_route_cell_lookup <- function() {
       stop("Muni route-cell lookup definition version does not match the Shiny metric definition.")
     }
   }
-  assign("routes", out, envir = .iso_metric_cache)
+  assign(cache_key, out, envir = .iso_metric_cache)
   out
 }
 
@@ -157,7 +172,10 @@ summarise_iso_metric_support <- function(poly_i) {
       cell_ids = integer(0), n_cells = 0L, area_m2 = NA_real_, area_km2 = NA_real_,
       n_records = NA_real_, n_species = NA_real_, n_birds = NA_real_,
       n_mammals = NA_real_, n_plants = NA_real_, n_plants_native = NA_real_,
-      n_plants_introduced = NA_real_, sampling_density = NA_real_,
+      n_plants_introduced = NA_real_,
+      completeness_species = NA_real_, completeness_plants = NA_real_,
+      completeness_birds = NA_real_, completeness_mammals = NA_real_,
+      sampling_density = NA_real_,
       mean_ndvi = NA_real_, greenspace_pct = NA_real_, n_stops = NA_real_,
       transit_access = NA_real_, unique_routes = NA_real_, nearest_stop_m = NA_real_,
       calenviro_ci = NA_real_, traffic_pct = NA_real_, sf_ej = NA_real_
@@ -172,10 +190,30 @@ summarise_iso_metric_support <- function(poly_i) {
   
   spp <- load_iso_species_cell_lookup()
   n_plants_native <- n_plants_introduced <- NA_real_
+  completeness <- c(species = NA_real_, plants = NA_real_, birds = NA_real_, mammals = NA_real_)
   if (is.null(spp)) {
     n_species <- n_birds <- n_mammals <- n_plants <- NA_real_
   } else {
     s <- spp[spp$cell_id %in% ids, , drop = FALSE]
+    # Sample completeness of each taxonomic group (species recorded / Chao2
+    # species expected), the same quantity as in the citywide reference
+    # (code/prep/04_rank_isochrone_reference.R)
+    completeness_groups <- list(
+      species = NULL, plants = ISO_PLANT_CLASSES, birds = "Aves", mammals = "Mammalia"
+    )
+    for (group_name in names(completeness_groups)) {
+      group_classes <- completeness_groups[[group_name]]
+      detections <- s[!is.na(s$species), c("cell_id", "species", "class")]
+      if (!is.null(group_classes)) detections <- detections[detections$class %in% group_classes, ]
+      detections <- unique(detections[, c("cell_id", "species")])
+      cells_detected <- as.integer(table(detections$species))
+      completeness[[group_name]] <- sample_completeness(
+        richness = length(cells_detected),
+        n_uniques = sum(cells_detected == 1),
+        n_duplicates = sum(cells_detected == 2),
+        n_sampled_cells = length(unique(detections$cell_id))
+      )
+    }
     n_species <- dplyr::n_distinct(s$species, na.rm = TRUE)
     n_birds <- dplyr::n_distinct(s$species[s$class == "Aves"], na.rm = TRUE)
     n_mammals <- dplyr::n_distinct(s$species[s$class == "Mammalia"], na.rm = TRUE)
@@ -208,6 +246,10 @@ summarise_iso_metric_support <- function(poly_i) {
     n_plants = n_plants,
     n_plants_native = n_plants_native,
     n_plants_introduced = n_plants_introduced,
+    completeness_species = completeness[["species"]],
+    completeness_plants = completeness[["plants"]],
+    completeness_birds = completeness[["birds"]],
+    completeness_mammals = completeness[["mammals"]],
     sampling_density = if (is.finite(area_km2) && area_km2 > 0) n_records / area_km2 else NA_real_,
     mean_ndvi = iso_weighted_mean(support$mean_ndvi, support$cell_area_m2),
     greenspace_pct = if (is.finite(area_m2) && area_m2 > 0) {
@@ -491,6 +533,7 @@ compute_iso_metrics <- function(iso_data, point, gbif_tab) {
         MetricSupportArea_km2 = round(support$area_km2, 3),
         MetricSupportNCells = as.integer(support$n_cells),
         MetricDefinitionVersion = ISO_METRIC_DEFINITION_VERSION,
+        MetricGridResolution = iso_grid_res(),
         DistToHotspot_km = dist_hot_km,
         DistToColdspot_km = dist_cold_km,
         EstimatedPopulation = pop_total,
@@ -503,6 +546,10 @@ compute_iso_metrics <- function(iso_data, point, gbif_tab) {
         Plant_Species = as.numeric(support$n_plants),
         Plant_Native_Species = as.numeric(support$n_plants_native),
         Plant_Introduced_Species = as.numeric(support$n_plants_introduced),
+        Completeness_Species = as.numeric(support$completeness_species),
+        Completeness_Plants = as.numeric(support$completeness_plants),
+        Completeness_Birds = as.numeric(support$completeness_birds),
+        Completeness_Mammals = as.numeric(support$completeness_mammals),
         SamplingDensity_km2 = as.numeric(support$sampling_density),
         Greenspace_percent = as.numeric(support$greenspace_pct),
         Transit_Stops = as.numeric(support$n_stops),

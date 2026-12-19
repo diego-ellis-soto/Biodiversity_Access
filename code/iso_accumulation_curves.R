@@ -59,11 +59,31 @@ ACCUMULATION_TIME_COLOURS <- c(
 accumulation_n_undetected <- function(cells_detected, n_sampled_cells) {
   n_uniques    <- sum(cells_detected == 1)
   n_duplicates <- sum(cells_detected == 2)
-  if (n_duplicates > 0) {
-    (n_sampled_cells - 1) / n_sampled_cells * n_uniques^2 / (2 * n_duplicates)
-  } else {
-    (n_sampled_cells - 1) / n_sampled_cells * n_uniques * (n_uniques - 1) / 2
-  }
+  chao2_n_undetected(n_uniques, n_duplicates, n_sampled_cells)
+}
+
+# The Chao2 formula itself, from the counts: species detected in exactly one
+# cell (n_uniques), in exactly two cells (n_duplicates), and the number of
+# sampled cells. Works on vectors, one element per assemblage, so the citywide
+# reference (code/prep/03_compute_isochrone_reference.R) uses the same formula
+# as the curves drawn in the app.
+chao2_n_undetected <- function(n_uniques, n_duplicates, n_sampled_cells) {
+  sampling_correction <- (n_sampled_cells - 1) / n_sampled_cells
+  ifelse(
+    n_duplicates > 0,
+    sampling_correction * n_uniques^2 / (2 * n_duplicates),
+    sampling_correction * n_uniques * (n_uniques - 1) / 2
+  )
+}
+
+# Sample completeness: species recorded as a share of the species expected
+# (recorded + Chao2 undetected). NA when there are too few sampled cells or
+# species, the same thresholds below which no accumulation curve is drawn.
+# An upper bound, because the Chao2 estimate is a lower bound. Works on vectors.
+sample_completeness <- function(richness, n_uniques, n_duplicates, n_sampled_cells) {
+  completeness <- richness / (richness + chao2_n_undetected(n_uniques, n_duplicates, n_sampled_cells))
+  too_sparse <- n_sampled_cells < ACCUMULATION_MIN_CELLS | richness < ACCUMULATION_MIN_SPECIES
+  ifelse(too_sparse, NA_real_, completeness)
 }
 
 # Expected species richness when `n_cells_levels` cells are sampled.
@@ -263,7 +283,8 @@ iso_accumulation_observed_by_group <- function(species_cells, cell_ids) {
 #   time_levels -- travel-time labels of the whole figure, so that every column
 #                  carries the same legend and they merge into one
 #   n_columns   -- number of mode columns in the whole figure
-plot_accumulation_mode_column <- function(mode_name, curves, observed, time_levels, n_columns) {
+#   grid_label  -- size of the grid cells that are the sampling units ("100 m")
+plot_accumulation_mode_column <- function(mode_name, curves, observed, time_levels, n_columns, grid_label) {
   group_levels <- names(ACCUMULATION_GROUPS)
 
   # With many modes side by side the columns are narrow: smaller type, and
@@ -332,7 +353,7 @@ plot_accumulation_mode_column <- function(mode_name, curves, observed, time_leve
     scale_y_continuous(labels = scales::comma) +
     facet_wrap(vars(group), ncol = 1, scales = "free", drop = FALSE) +
     labs(
-      x = "100 m cells sampled",
+      x = glue::glue("{grid_label} cells sampled"),
       y = "Species richness",
       title = stringr::str_wrap(mode_name, width = 18)
     ) +
@@ -369,7 +390,8 @@ plot_accumulation_mode_column <- function(mode_name, curves, observed, time_leve
 #               richness, richness_lcl, richness_ucl, richness_expected
 #   observed -- one row per isochrone x group: mode, time, group, n_cells,
 #               richness. Lays out the columns and supplies the points.
-plot_iso_accumulation_curves <- function(curves, observed) {
+#   grid_label -- size of the grid cells that are the sampling units ("100 m")
+plot_iso_accumulation_curves <- function(curves, observed, grid_label = "100 m") {
   mode_levels <- unique(observed$mode)
 
   # Travel times on the map, in legend order
@@ -386,7 +408,8 @@ plot_iso_accumulation_curves <- function(curves, observed) {
       curves      = curves |> filter(mode == mode_name),
       observed    = observed |> filter(mode == mode_name),
       time_levels = time_levels,
-      n_columns   = length(mode_levels)
+      n_columns   = length(mode_levels),
+      grid_label  = grid_label
     )
   }
 
@@ -397,11 +420,81 @@ plot_iso_accumulation_curves <- function(curves, observed) {
       caption = paste(
         "Solid line: rarefaction. Point: species recorded. Dashed line: extrapolation to twice the sampled cells. Band: 95% bootstrap confidence interval.",
         "Species expected: Chao2 estimate of all species present, recorded or not; a lower bound, shown for the longest travel time of each mode.",
-        "Cells sampled: 100 m cells with at least one record of the group.",
+        glue::glue("Cells sampled: {grid_label} cells with at least one record of the group."),
         "Estimators as in iNEXT (incidence data, q = 0).",
         sep = "\n"
       ),
       theme = theme(plot.caption = element_text(hjust = 0, colour = "grey35", size = 10))
     ) &
     theme(legend.position = "bottom")
+}
+
+# Sampling completeness of every isochrone and taxonomic group in one figure:
+# one row per isochrone (mode and travel time), one column per taxonomic group.
+# Each bar is the share of the expected species that has been recorded, and is
+# labelled with that share and its citywide percentile.
+#   completeness -- one row per isochrone x group: mode, time, group,
+#                   completeness (0-1, NA when there are too few records) and
+#                   percentile (0-100, rank among the citywide reference
+#                   isochrones of the same mode and travel time; NA where
+#                   there is no reference)
+#   mode_colours -- named vector, bar colour of each mode
+#   grid_label   -- size of the grid cells that are the sampling units ("100 m")
+plot_iso_sample_completeness <- function(completeness, mode_colours, grid_label = "100 m") {
+  # One row per isochrone, in the order the isochrones were generated
+  isochrone_levels <- completeness |>
+    distinct(mode, time) |>
+    mutate(isochrone = glue::glue("{mode} \u2014 {time} min")) |>
+    pull(isochrone)
+
+  completeness <- completeness |>
+    mutate(
+      isochrone = factor(glue::glue("{mode} \u2014 {time} min"), levels = rev(isochrone_levels)),
+      group     = factor(group, levels = names(ACCUMULATION_GROUPS))
+    )
+
+  # Bar label: the completeness, and its percentile where there is a reference
+  completeness <- completeness |>
+    mutate(
+      label = case_when(
+        is.na(completeness) ~ "Too few records",
+        is.na(percentile)   ~ scales::percent(completeness, accuracy = 1),
+        TRUE ~ glue::glue("{scales::percent(completeness, accuracy = 1)} \u00b7 {round(percentile, 1)}th percentile")
+      )
+    )
+
+  ggplot(completeness, aes(y = isochrone)) +
+    # Grey track from 0 to 100%, so short bars are still readable
+    geom_col(aes(x = 1), fill = "grey93", width = 0.72) +
+    geom_col(aes(x = completeness, fill = mode), width = 0.72, na.rm = TRUE) +
+    geom_text(aes(x = 0.02, label = label), hjust = 0, size = 3.7, colour = "grey15") +
+    scale_fill_manual(values = mode_colours, guide = "none") +
+    scale_x_continuous(
+      labels = scales::percent,
+      limits = c(0, 1),
+      breaks = c(0, 0.5, 1),
+      expand = c(0, 0)
+    ) +
+    facet_wrap(vars(group), nrow = 1, drop = FALSE) +
+    labs(
+      x = "Species recorded, as a share of the species expected",
+      y = NULL,
+      caption = paste(
+        "Sampling completeness: species recorded divided by the species expected (Chao2 estimate). It is an upper bound.",
+        "Percentile: citywide rank among isochrones of the same mode and travel time.",
+        glue::glue("Too few records: fewer than {ACCUMULATION_MIN_CELLS} grid cells ({grid_label}) with records, or fewer than {ACCUMULATION_MIN_SPECIES} species."),
+        sep = "\n"
+      )
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      strip.text         = element_text(face = "bold", size = 12),
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor   = element_blank(),
+      # Wide enough that "100%" and the next panel's "0%" do not collide
+      panel.spacing.x    = unit(2.4, "lines"),
+      plot.margin        = margin(5, 20, 5, 5),
+      axis.text.y        = element_text(size = 12, colour = "grey15"),
+      plot.caption       = element_text(hjust = 0, colour = "grey35", size = 10)
+    )
 }

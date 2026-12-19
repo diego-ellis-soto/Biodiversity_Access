@@ -49,4 +49,11 @@ outputs/tables/
 data/raw/
 data/intermediate/
 
+*.sbatch
 
+
+# SF EJ 999 fix: staging outputs and pre-fix backups (code/prep/fix_sf_ej_nodata.R)
+outputs/results/ej_fix/
+
+# Precomputed isochrone polygons (574 MB): kept on the Hugging Face dataset, not in git
+outputs/isochrones/

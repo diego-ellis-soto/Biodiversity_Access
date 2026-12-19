@@ -102,30 +102,30 @@ project_path <- function(...) {
   )
 }
 
-.ISO_SPECIES_CELL_RDS <- project_path(
-  "outputs", "results", "gbif_cell_species_100m.rds"
-)
-.ISO_ROUTE_CELL_RDS <- project_path(
-  "outputs", "results", "muni_route_cells_100m.rds"
-)
+# TEMPORARY (grid-resolution testing): the isochrone metrics and their citywide
+# reference exist for three grids. The "Grid resolution" toggles next to the
+# isochrone controls set options(bas.grid_res = ...); iso_grid_res() reads it.
+# The option is global to the R process (like bas.transit_charge_wait), so two
+# people using the app at once share the setting -- fine for testing only.
+.ISO_GRID_RESOLUTIONS <- c("100m", "500m", "1km")
+iso_grid_res <- function() getOption("bas.grid_res", "100m")
 
-Sys.setenv(
-  ISO_METRIC_GRID_GPKG = project_path(
-    "outputs", "results", "grid_results_100m.gpkg"
-  ),
-  ISOCHRONE_REFERENCE_RDS = project_path(
-    "outputs", "results", "isochrone_basi_100m.rds"
-  )
-)
+# Absolute path of one per-grid file in outputs/results/, e.g.
+# iso_results_file("grid_results", "gpkg") -> .../grid_results_100m.gpkg
+iso_results_file <- function(stem, extension, grid_res = iso_grid_res()) {
+  project_path("outputs", "results", paste0(stem, "_", grid_res, ".", extension))
+}
 
 # Fail early with an informative message rather than surfacing the same missing
 # relative-path error from multiple Shiny outputs.
-.required_harmonized_files <- c(
-  grid = Sys.getenv("ISO_METRIC_GRID_GPKG"),
-  reference = Sys.getenv("ISOCHRONE_REFERENCE_RDS"),
-  species_lookup = .ISO_SPECIES_CELL_RDS,
-  route_lookup = .ISO_ROUTE_CELL_RDS
-)
+.required_harmonized_files <- unlist(lapply(.ISO_GRID_RESOLUTIONS, function(grid_res) {
+  c(
+    iso_results_file("grid_results", "gpkg", grid_res),
+    iso_results_file("isochrone_basi", "rds", grid_res),
+    iso_results_file("gbif_cell_species", "rds", grid_res),
+    iso_results_file("muni_route_cells", "rds", grid_res)
+  )
+}))
 .missing_harmonized_files <- .required_harmonized_files[
   !file.exists(.required_harmonized_files)
 ]
@@ -144,6 +144,8 @@ if (length(.missing_harmonized_files) > 0) {
 # Load the shared metric definition BEFORE the audited metric helper.
 source("code/iso_metric_definitions.R")
 source("code/setup_unified.R")
+# Species accumulation curves (needs ISO_PLANT_CLASSES from the definitions)
+source("code/iso_accumulation_curves.R")
 
 # --- transit fix: the timetable must carry a transfers table ----------------
 # gtfs_traveltimes() refuses to run without one, and gtfs_transfer_table() has
@@ -203,6 +205,10 @@ theme <- bs_theme(
 # GBIF UI VALUES FROM PARQUET
 # =============================================================================
 con_temp <- dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+# Cap memory and spill (shared scratch disks)
+dbExecute(con_temp, "SET memory_limit='4GB';")
+dbExecute(con_temp, "SET temp_directory='/tmp/duckdb_spill';")
+dbExecute(con_temp, "SET max_temp_directory_size='10GB';")
 dbExecute(con_temp, "INSTALL spatial; LOAD spatial;")
 dbExecute(con_temp, "INSTALL httpfs; LOAD httpfs;")
 gbif_tab_temp <- tbl(con_temp, glue("read_parquet('{gbif_parquet}')"))
@@ -256,6 +262,75 @@ BAI_GROUP_COLORS <- c(
   equity = "#7a58a6"
 )
 
+# The four BAI dimensions and the percentile axes (0-1) each one is made of.
+# A dimension score is the mean of its axes; the BAI is the weighted mean of
+# the four dimension scores.
+BAI_DIMENSION_AXES <- list(
+  access            = c("Mobility_Access_std", "Route_Access_std"),
+  biodiversity      = c("Biodiversity_Potential_std", "Observation_Intensity_std"),
+  green_environment = c("Environmental_Quality_std", "Greenspace_Cover_std"),
+  equity            = c("Equity_Context_std")
+)
+BAI_DIMENSION_LABELS <- c(
+  access            = "Transit",
+  biodiversity      = "Biodiversity",
+  green_environment = "Greenspace",
+  equity            = "Equity"
+)
+# Default: the four dimensions count equally
+BAI_DEFAULT_WEIGHTS <- c(access = 0.25, biodiversity = 0.25, green_environment = 0.25, equity = 0.25)
+
+# Dimension weights as a named vector that sums to 1, from whatever the weight
+# radar sent (a named list of fractions). Anything unusable gives the default.
+normalize_bai_weights <- function(weights) {
+  if (is.null(weights)) return(BAI_DEFAULT_WEIGHTS)
+  weights <- suppressWarnings(as.numeric(unlist(weights)[names(BAI_DEFAULT_WEIGHTS)]))
+  if (length(weights) != 4 || any(!is.finite(weights)) || any(weights < 0) || sum(weights) <= 0) {
+    return(BAI_DEFAULT_WEIGHTS)
+  }
+  setNames(weights / sum(weights), names(BAI_DEFAULT_WEIGHTS))
+}
+
+# BAI (0-1) of each row of a matrix whose columns are the seven axes named in
+# BAI_DIMENSION_AXES: mean of the axes within each dimension, then the
+# weighted mean of the four dimension scores.
+weighted_bai <- function(axis_matrix, weights = BAI_DEFAULT_WEIGHTS) {
+  bai <- rep(0, nrow(axis_matrix))
+  for (dimension in names(BAI_DIMENSION_AXES)) {
+    dimension_score <- rowMeans(axis_matrix[, BAI_DIMENSION_AXES[[dimension]], drop = FALSE])
+    bai <- bai + weights[[dimension]] * dimension_score
+  }
+  bai
+}
+
+# Draggable four-spoke radar for weighting the BAI dimensions (behaviour in
+# www/bai_weight_radar.js). input[[input_id]] is a named list of the four
+# weights as fractions; it is NULL until the user first moves a dot.
+bai_weight_radar_input <- function(input_id) {
+  dimensions <- lapply(names(BAI_DIMENSION_LABELS), function(dimension) {
+    list(
+      key   = dimension,
+      label = BAI_DIMENSION_LABELS[[dimension]],
+      color = BAI_GROUP_COLORS[[dimension]]
+    )
+  })
+  tags$div(
+    class = "bai-weight-radar",
+    id = input_id,
+    `data-dimensions` = jsonlite::toJSON(dimensions, auto_unbox = TRUE),
+    tags$div(
+      style = "font-size:12px; color:#55645c; line-height:1.4;",
+      "Drag a dot outward to make that dimension count more. Scores and ranks below update when you let go."
+    ),
+    tags$svg(style = "width:100%; max-width:360px; display:block; margin:0 auto; user-select:none;"),
+    tags$div(
+      style = "text-align:right; font-size:12px;",
+      tags$a(href = "#", class = "bai-weight-reset", icon("undo"), " Reset to equal weights")
+    ),
+    tags$script(src = "bai_weight_radar.js")
+  )
+}
+
 bai_dimension_group_legend_ui <- function() {
   tags$div(
     style = paste0(
@@ -267,7 +342,7 @@ bai_dimension_group_legend_ui <- function() {
         "border-left:5px solid ", BAI_GROUP_COLORS[["access"]],
         "; background:#f5f8fc; border-radius:7px; padding:7px 9px;"
       ),
-      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["access"]], ";"), "ACCESS"),
+      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["access"]], ";"), "TRANSIT"),
       tags$br(),
       tags$small("Transit access · Muni route access")
     ),
@@ -276,7 +351,7 @@ bai_dimension_group_legend_ui <- function() {
         "border-left:5px solid ", BAI_GROUP_COLORS[["biodiversity"]],
         "; background:#fff8ef; border-radius:7px; padding:7px 9px;"
       ),
-      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["biodiversity"]], ";"), "BIODIVERSITY EVIDENCE"),
+      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["biodiversity"]], ";"), "BIODIVERSITY"),
       tags$br(),
       tags$small("Species richness · GBIF sampling density")
     ),
@@ -285,7 +360,7 @@ bai_dimension_group_legend_ui <- function() {
         "border-left:5px solid ", BAI_GROUP_COLORS[["green_environment"]],
         "; background:#f1f8f3; border-radius:7px; padding:7px 9px;"
       ),
-      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["green_environment"]], ";"), "GREEN ENVIRONMENT"),
+      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["green_environment"]], ";"), "GREENSPACE"),
       tags$br(),
       tags$small("Vegetation NDVI · Greenspace cover")
     ),
@@ -294,7 +369,7 @@ bai_dimension_group_legend_ui <- function() {
         "border-left:5px solid ", BAI_GROUP_COLORS[["equity"]],
         "; background:#f7f3fb; border-radius:7px; padding:7px 9px;"
       ),
-      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["equity"]], ";"), "EQUITY CONTEXT"),
+      tags$b(style = paste0("color:", BAI_GROUP_COLORS[["equity"]], ";"), "EQUITY"),
       tags$br(),
       tags$small("SF EJ context · outward = lower burden")
     )
@@ -969,56 +1044,9 @@ if (length(.b0) == 1 && length(.b1) >= 1 && any(.b1 > .b0)) {
 eval(parse(text = paste(.iso_lines, collapse = "\n")))
 rm(.iso_lines, .b0, .b1)
 
-# The audited helper is sourced into this app environment. Replace only its two
-# lazy lookup loaders so they keep using the absolute project-root paths above
+# The three lazy lookup loaders in code/iso_metrics_AUDITED.R find their files
+# through iso_results_file() above, so they use absolute project-root paths
 # even if Shiny later changes the working directory.
-load_iso_species_cell_lookup <- function() {
-  if (exists("species", envir = .iso_metric_cache, inherits = FALSE)) {
-    return(get("species", envir = .iso_metric_cache, inherits = FALSE))
-  }
-  
-  path <- .ISO_SPECIES_CELL_RDS
-  if (!file.exists(path)) {
-    warning(
-      "Missing ", path, ". Run corrected 03_compute_isochrone_basi.R before ",
-      "using definition-matched biodiversity percentiles."
-    )
-    result <- NULL
-  } else {
-    result <- readRDS(path)
-    ver <- attr(result, "iso_metric_definition_version")
-    if (is.null(ver) || !identical(ver, ISO_METRIC_DEFINITION_VERSION)) {
-      stop("GBIF cell lookup definition version does not match the Shiny metric definition.")
-    }
-  }
-  
-  assign("species", result, envir = .iso_metric_cache)
-  result
-}
-
-load_iso_route_cell_lookup <- function() {
-  if (exists("routes", envir = .iso_metric_cache, inherits = FALSE)) {
-    return(get("routes", envir = .iso_metric_cache, inherits = FALSE))
-  }
-  
-  path <- .ISO_ROUTE_CELL_RDS
-  if (!file.exists(path)) {
-    warning(
-      "Missing ", path, ". Run corrected 03_compute_isochrone_basi.R before ",
-      "using definition-matched route-access percentiles."
-    )
-    result <- NULL
-  } else {
-    result <- readRDS(path)
-    ver <- attr(result, "iso_metric_definition_version")
-    if (is.null(ver) || !identical(ver, ISO_METRIC_DEFINITION_VERSION)) {
-      stop("Muni route-cell lookup definition version does not match the Shiny metric definition.")
-    }
-  }
-  
-  assign("routes", result, envir = .iso_metric_cache)
-  result
-}
 
 
 # =============================================================================
@@ -1030,10 +1058,8 @@ load_iso_route_cell_lookup <- function() {
 # The corrected Step-5 reference and compute_iso_metrics() share the definition
 # version declared in code/iso_metric_definitions.R. Old reference files are
 # rejected rather than silently mixing incompatible metric definitions.
-iso_reference_path <- Sys.getenv(
-  "ISOCHRONE_REFERENCE_RDS",
-  unset = file.path("outputs", "results", "isochrone_basi_100m.rds")
-)
+# One reference file per grid resolution (isochrone_basi_<grid>.rds), built by
+# code/prep/03_compute_isochrone_reference.R + 04_rank_isochrone_reference.R.
 
 normalize_reference_mode <- function(x) {
   x <- tolower(trimws(as.character(x)))
@@ -1169,6 +1195,27 @@ iso_reference_metric_spec <- list(
     raw = "sf_ej_score", pct = "pctile_sf_ej_score",
     out = "pctile_SF_EJ_Score", axis = "Equity_Context_std",
     label = "SF EJ context", direction = "lower"
+  ),
+  # Sample completeness (species recorded / Chao2 species expected); not a BAI axis
+  Completeness_Species = list(
+    raw = "completeness_species", pct = "pctile_completeness_species",
+    out = "pctile_Completeness_Species", axis = NA_character_,
+    label = "Sample completeness, all species", direction = "higher"
+  ),
+  Completeness_Plants = list(
+    raw = "completeness_plants", pct = "pctile_completeness_plants",
+    out = "pctile_Completeness_Plants", axis = NA_character_,
+    label = "Sample completeness, plants", direction = "higher"
+  ),
+  Completeness_Birds = list(
+    raw = "completeness_birds", pct = "pctile_completeness_birds",
+    out = "pctile_Completeness_Birds", axis = NA_character_,
+    label = "Sample completeness, birds", direction = "higher"
+  ),
+  Completeness_Mammals = list(
+    raw = "completeness_mammals", pct = "pctile_completeness_mammals",
+    out = "pctile_Completeness_Mammals", axis = NA_character_,
+    label = "Sample completeness, mammals", direction = "higher"
   )
 )
 
@@ -1189,7 +1236,7 @@ build_iso_reference_metric_map <- function(spec = iso_reference_metric_spec) {
   }))
 }
 
-load_iso_reference <- function(path = iso_reference_path) {
+load_iso_reference <- function(path) {
   if (!file.exists(path)) {
     warning(
       "Precomputed isochrone reference not found: ", path,
@@ -1247,8 +1294,9 @@ load_iso_reference <- function(path = iso_reference_path) {
     dplyr::count(mode, time_min, name = "n_reference") |>
     dplyr::arrange(mode, time_min)
   
-  # This audited reference was validated against the complete SF 100 m origin
-  # grid: 24,182 origins in each supported mode × time group.
+  # Every supported mode × time group must hold every origin cell of the grid
+  # (24,182 at 100 m; 1,054 at 500 m; 291 at 1 km).
+  n_origins <- dplyr::n_distinct(ref$cell_id)
   expected_counts <- tidyr::crossing(
     mode = c("walking", "cycling", "driving"),
     time_min = c(5, 10, 15)
@@ -1256,11 +1304,11 @@ load_iso_reference <- function(path = iso_reference_path) {
     dplyr::left_join(counts, by = c("mode", "time_min"))
   
   bad_counts <- is.na(expected_counts$n_reference) |
-    expected_counts$n_reference != 24182L
+    expected_counts$n_reference != n_origins
   
   if (any(bad_counts)) {
     warning(
-      "Isochrone reference is incomplete. Expected 24,182 origin rows in every ",
+      "Isochrone reference is incomplete: ", path, ". Expected ", n_origins, " origin rows in every ",
       "walking/cycling/driving × 5/10/15-minute group. Scoring is disabled. ",
       "Rerun the validated Step-5 recovery/output before launching the app."
     )
@@ -1278,12 +1326,18 @@ load_iso_reference <- function(path = iso_reference_path) {
 }
 
 iso_reference_metric_map <- build_iso_reference_metric_map()
-iso_reference <- load_iso_reference()
+# TEMPORARY (grid-resolution testing): the reference of every grid is loaded at
+# startup; current_iso_reference() is the one for the grid selected in the UI.
+iso_references <- lapply(
+  setNames(.ISO_GRID_RESOLUTIONS, .ISO_GRID_RESOLUTIONS),
+  function(grid_res) load_iso_reference(iso_results_file("isochrone_basi", "rds", grid_res))
+)
+current_iso_reference <- function() iso_references[[iso_grid_res()]]
 
 # Cache each exact mode × time reference subset. No other group may enter a row's
 # percentile calculation.
 .iso_reference_group_cache <- new.env(parent = emptyenv())
-get_iso_reference_group <- function(mode, time_min, ref = iso_reference) {
+get_iso_reference_group <- function(mode, time_min, ref = current_iso_reference()) {
   if (is.null(ref)) return(NULL)
   mode <- normalize_reference_mode(mode)
   time_min <- suppressWarnings(as.numeric(time_min))
@@ -1293,7 +1347,7 @@ get_iso_reference_group <- function(mode, time_min, ref = iso_reference) {
     return(NULL)
   }
   
-  key <- paste0(mode, "__", time_min)
+  key <- paste0(iso_grid_res(), "__", mode, "__", time_min)
   if (exists(key, envir = .iso_reference_group_cache, inherits = FALSE)) {
     return(get(key, envir = .iso_reference_group_cache, inherits = FALSE))
   }
@@ -1334,7 +1388,8 @@ get_iso_reference_group <- function(mode, time_min, ref = iso_reference) {
 
 .iso_reference_bai_cache <- new.env(parent = emptyenv())
 
-get_reference_bai_distribution <- function(mode, time_min, ref = iso_reference) {
+get_reference_bai_distribution <- function(mode, time_min, ref = current_iso_reference(),
+                                           weights = BAI_DEFAULT_WEIGHTS) {
   mode <- normalize_reference_mode(mode)
   time_min <- suppressWarnings(as.numeric(time_min))
   
@@ -1348,34 +1403,36 @@ get_reference_bai_distribution <- function(mode, time_min, ref = iso_reference) 
     return(numeric(0))
   }
   
-  key <- paste0("bai__", mode, "__", time_min)
+  # The seven axes (0-1) of every reference isochrone that has all of them are
+  # cached per grid x mode x time; the weighted BAI is computed from that
+  # matrix on each call, because the weights are the user's.
+  key <- paste0("bai_axes__", iso_grid_res(), "__", mode, "__", time_min)
   if (exists(key, envir = .iso_reference_bai_cache, inherits = FALSE)) {
-    return(get(key, envir = .iso_reference_bai_cache, inherits = FALSE))
-  }
-  
-  g <- get_iso_reference_group(mode, time_min, ref = ref)
-  result <- numeric(0)
-  
-  if (!is.null(g) && nrow(g) > 0 &&
-      all(.reference_bai_pct_cols %in% names(g))) {
-    mat <- as.matrix(g[, .reference_bai_pct_cols, drop = FALSE])
-    storage.mode(mat) <- "numeric"
-    complete <- rowSums(is.finite(mat)) == length(.reference_bai_pct_cols)
-    
-    if (any(complete)) {
-      # Stored reference percentiles are on 0–100; BAI itself is on 0–1.
-      result <- rowMeans(mat[complete, , drop = FALSE]) / 100
-      result <- result[is.finite(result)]
+    axis_matrix <- get(key, envir = .iso_reference_bai_cache, inherits = FALSE)
+  } else {
+    g <- get_iso_reference_group(mode, time_min, ref = ref)
+    axis_matrix <- NULL
+    if (!is.null(g) && nrow(g) > 0 &&
+        all(.reference_bai_pct_cols %in% names(g))) {
+      # Stored reference percentiles are on 0-100; the axes are on 0-1.
+      # .reference_bai_pct_cols is in the same order as the axis names below.
+      axis_matrix <- as.matrix(g[, .reference_bai_pct_cols, drop = FALSE]) / 100
+      storage.mode(axis_matrix) <- "numeric"
+      colnames(axis_matrix) <- unlist(BAI_DIMENSION_AXES, use.names = FALSE)
+      complete <- rowSums(is.finite(axis_matrix)) == ncol(axis_matrix)
+      axis_matrix <- axis_matrix[complete, , drop = FALSE]
     }
+    assign(key, axis_matrix, envir = .iso_reference_bai_cache)
   }
   
-  assign(key, result, envir = .iso_reference_bai_cache)
-  result
+  if (is.null(axis_matrix) || nrow(axis_matrix) == 0) return(numeric(0))
+  result <- weighted_bai(axis_matrix, weights)
+  result[is.finite(result)]
 }
 
 
 validate_iso_reference_percentiles <- function(
-    ref = iso_reference,
+    ref = current_iso_reference(),
     metric_map = iso_reference_metric_map,
     tolerance_pct_points = 0.11
 ) {
@@ -1434,11 +1491,16 @@ validate_iso_reference_percentiles <- function(
   invisible(diagnostics)
 }
 
-iso_reference_validation <- validate_iso_reference_percentiles()
+# Check the stored percentiles of every grid's reference
+iso_reference_validation <- lapply(.ISO_GRID_RESOLUTIONS, function(grid_res) {
+  options(bas.grid_res = grid_res)
+  validate_iso_reference_percentiles()
+})
+options(bas.grid_res = "100m")
 
 score_iso_metrics_against_reference <- function(
     metrics,
-    ref = iso_reference,
+    ref = current_iso_reference(),
     metric_map = iso_reference_metric_map
 ) {
   if (is.null(metrics) || nrow(metrics) == 0) return(metrics)
@@ -1485,7 +1547,7 @@ score_iso_metrics_against_reference <- function(
       
       out$Reference_N[[i]] <- nrow(ref_i)
       out$Reference_Status[[i]] <- paste0(
-        "Citywide SF reference: ", nrow(ref_i), " precomputed 100 m origins · ",
+        "Citywide SF reference: ", nrow(ref_i), " precomputed ", iso_grid_res(), " origins · ",
         pretty_mode(mode_i), " · ", time_i, " min"
       )
       
@@ -1516,9 +1578,11 @@ score_iso_metrics_against_reference <- function(
   out
 }
 
-# Full seven-axis BAI only. Missing dimensions are explicit; BAI is NOT silently
-# redefined as a mean over a smaller denominator.
-add_reference_bai <- function(metrics) {
+# BAI = weighted mean of the four dimension scores (see weighted_bai()), equal
+# weights unless the user set their own. Calculated only when all seven axes
+# are available: missing dimensions are explicit; BAI is NOT silently redefined
+# as a mean over a smaller denominator.
+add_reference_bai <- function(metrics, weights = BAI_DEFAULT_WEIGHTS) {
   if (is.null(metrics) || nrow(metrics) == 0) return(metrics)
   out <- metrics
   
@@ -1547,13 +1611,13 @@ add_reference_bai <- function(metrics) {
   
   out$BAI <- NA_real_
   if (any(complete)) {
-    out$BAI[complete] <- rowMeans(axis_mat[complete, , drop = FALSE])
+    out$BAI[complete] <- weighted_bai(axis_mat[complete, , drop = FALSE], weights)
   }
   
   out$BAI_n_components <- as.integer(n_components)
   out$BAI_reference_complete <- complete
   out$BAI_reference_system <- paste0(
-    "same mode × same time precomputed 100 m isochrones; metric definition ",
+    "same mode × same time precomputed ", iso_grid_res(), " isochrones; metric definition ",
     ISO_METRIC_DEFINITION_VERSION
   )
   
@@ -1572,7 +1636,7 @@ add_reference_bai <- function(metrics) {
       
       mode_i <- normalize_reference_mode(out[[mode_col]][[i]])
       time_i <- suppressWarnings(as.numeric(out[[time_col]][[i]]))
-      ref_bai <- get_reference_bai_distribution(mode_i, time_i)
+      ref_bai <- get_reference_bai_distribution(mode_i, time_i, weights = weights)
       
       if (length(ref_bai) == 0) next
       
@@ -1980,6 +2044,29 @@ osm_greenspace_feature_count <- if (!is.null(osm_greenspace_3857)) {
 
 # Transport-mode choices, shared by the Explorer checkboxes and the Comparer
 # single-select dropdowns so both tabs offer the same modes.
+# Grid resolution dropdown shown next to the isochrone controls of the Explorer
+# and Comparer tabs. Both copies are kept in sync by the server (see "Grid
+# resolution" there). The choice takes effect when "Generate Isochrones" or
+# "Compare" is next pressed. To remove the feature, delete this
+# function, its two calls in the UI and that server block; the metric code
+# then always uses the 100 m default of iso_grid_res().
+grid_res_toggle <- function(input_id) {
+  tags$div(
+    style = "margin:8px 0; text-align:left;",
+    selectInput(
+      input_id,
+      "Grid resolution:",
+      choices = c("100 m" = "100m", "500 m" = "500m", "1 km" = "1km"),
+      selected = "100m"
+    ),
+    tags$small(
+      style = "color:#66766e; display:block; margin-top:-8px;",
+      "Sets both the grid cells metrics are counted on and the citywide reference isochrones they are ranked against. ",
+      "Applied the next time isochrones are generated."
+    )
+  )
+}
+
 transport_mode_choices <- list(
   "Driving"               = "driving",
   "Walking"               = "walking",
@@ -1994,7 +2081,12 @@ transport_mode_choices <- list(
 # =============================================================================
 ui <- dashboardPage(
   skin = "green",
-  dashboardHeader(title = "SF Biodiversity Access Tool"),
+  title = "SF Biodiversity Access Tool",
+  # The leaf replaces the full title when the sidebar is collapsed to its icon strip
+  dashboardHeader(title = tagList(
+    tags$span(class = "logo-lg", "SF Biodiversity Access Tool"),
+    tags$span(class = "logo-mini", icon("leaf"))
+  )),
   
   dashboardSidebar(
     sidebarMenu(id = "tabs",
@@ -2009,6 +2101,9 @@ ui <- dashboardPage(
   dashboardBody(
     tags$head(
       tags$link(rel = "stylesheet", type = "text/css", href = "app_pastel.css"),
+      # Collapsing the sidebar leaves a strip of icons that still switch tabs
+      # (hovering an icon shows its label), instead of hiding the menu entirely.
+      tags$script(HTML("$(function () { $('body').addClass('sidebar-mini'); });")),
       
       tags$style(HTML("
         /* ================================================================
@@ -2368,7 +2463,22 @@ ui <- dashboardPage(
     theme = theme,
     # useShinyjs(),   # removed with library(shinyjs) -- no shinyjs features are used
     div(id = "loading", style = "display:none; font-size:20px; color:red;", "Calculating..."),
-    
+
+    # Instant feedback on "Generate Isochrones": the browser swaps the button to
+    # a spinner on click, without waiting for the server, and restores it when
+    # the server goes idle again.
+    tags$script(HTML("
+      $(document).on('click', '#generate_iso', function() {
+        var btn = $(this);
+        if (btn.data('busy')) return;
+        btn.data('busy', true).data('label', btn.html());
+        btn.html('<i class=\"fa fa-spinner fa-spin\"></i> Generating isochrones...').addClass('disabled');
+        $(document).one('shiny:idle', function() {
+          btn.html(btn.data('label')).removeClass('disabled').data('busy', false);
+        });
+      });
+    ")),
+
     tabItems(
       tabItem(
         tabName = "isochrone",
@@ -2471,6 +2581,7 @@ ui <- dashboardPage(
               selected = c(5, 10)
             ),
             
+            grid_res_toggle("grid_res"),
             actionButton("generate_iso", "Generate Isochrones", icon = icon("play")),
             actionButton("clear_map", "Clear", icon = icon("times")),
             tags$hr(),
@@ -2504,13 +2615,27 @@ ui <- dashboardPage(
         fluidRow(
           box(title = "Biodiversity Access Score", status = "warning", solidHeader = TRUE, width = 4, uiOutput("bioScoreBox")),
           box(title = "Transit Access Score", status = "primary", solidHeader = TRUE, width = 4, uiOutput("transitScoreBox")),
-          box(title = "Isochrone-Benchmarked Biodiversity Access Index", width = 4, uiOutput("biodiversityAccessIndexBox"))
+          box(
+            title = "Isochrone-Benchmarked Biodiversity Access Index", width = 4,
+            # Outside the uiOutput, so that re-rendering the scores does not reset the weights.
+            # Starts collapsed: the index is shown with equal weights until the user opens it.
+            fluidRow(
+              box(
+                title = "Customize score weights",
+                width = 12,
+                collapsible = TRUE,
+                collapsed = TRUE,
+                bai_weight_radar_input("bai_weights")
+              )
+            ),
+            uiOutput("biodiversityAccessIndexBox")
+          )
         ),
         
         
         fluidRow(
-          box(title = "Closest Greenspace", status = "success", solidHeader = TRUE, width = 6, uiOutput("closestGreenspaceUI")),
-          box(title = "Closest RSF Program", status = "success", solidHeader = TRUE, width = 6, uiOutput("closestRSFProgramUI"))
+          box(title = "Closest Greenspace", status = "success", solidHeader = TRUE, width = 6, collapsible = TRUE, collapsed = TRUE, uiOutput("closestGreenspaceUI")),
+          box(title = "Closest RSF Program", status = "success", solidHeader = TRUE, width = 6, collapsible = TRUE, collapsed = TRUE, uiOutput("closestRSFProgramUI"))
         ),
         
         # Spider plot is hidden until isochrones exist (output.iso_ready), so the
@@ -2571,6 +2696,7 @@ ui <- dashboardPage(
               solidHeader = TRUE,
               width = 12,
               collapsible = TRUE,
+              collapsed = TRUE,
               uiOutput("baiDimensionDetailsBox")
             )
           )
@@ -2606,8 +2732,43 @@ ui <- dashboardPage(
             collapsed = TRUE,
             plotOutput("transitMetricsPlot", height = "450px") %>% withSpinner(type = 8, color = "#005B95")
           )
+        ),
+
+        # Sampling completeness of every isochrone (rows) and taxonomic group
+        # (columns) in one figure, then the accumulation curves behind those
+        # numbers. Like every box below the spider plot, both start collapsed.
+        conditionalPanel(
+          condition = "output.iso_ready",
+          fluidRow(
+            box(
+              title = "Sampling Completeness",
+              status = "primary",
+              solidHeader = TRUE,
+              width = 12,
+              collapsible = TRUE,
+              collapsed = TRUE,
+              p("How much of the biodiversity within reach has been recorded so far. ",
+                "100% means every species expected in the isochrone has been observed; ",
+                "a low value means the area is under-sampled."),
+              plotOutput("sampleCompletenessPlot", height = "auto") %>% withSpinner(type = 8, color = "#005B95")
+            )
+          ),
+          fluidRow(
+            box(
+              title = "Species Accumulation Curves",
+              status = "primary",
+              solidHeader = TRUE,
+              width = 12,
+              collapsible = TRUE,
+              collapsed = TRUE,
+              p("How quickly new species turn up as more of each isochrone is sampled. ",
+                "A curve that is still climbing means the area is under-sampled; ",
+                "a curve that flattens means most species there have been recorded."),
+              plotOutput("accumulationCurvesPlot", height = "950px") %>% withSpinner(type = 8, color = "#005B95")
+            )
+          )
         )
-        
+
       ),
       
       # =====================================================================
@@ -2674,6 +2835,7 @@ ui <- dashboardPage(
         fluidRow(
           column(
             width = 12, align = "center",
+            grid_res_toggle("cmp_grid_res"),
             actionButton("cmp_compare", "Compare", icon = icon("balance-scale"),
                          class = "btn-success btn-lg",
                          style = "padding: 12px 45px; font-size: 20px; font-weight: 600;"),
@@ -3879,6 +4041,10 @@ server <- function(input, output, session) {
   # DuckDB connection
   # ---------------------------------------------------------------------------
   con <- dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+  # Cap memory and spill (shared scratch disks)
+  dbExecute(con, "SET memory_limit='4GB';")
+  dbExecute(con, "SET temp_directory='/tmp/duckdb_spill';")
+  dbExecute(con, "SET max_temp_directory_size='10GB';")
   dbExecute(con, "INSTALL spatial; LOAD spatial;")
   dbExecute(con, "INSTALL httpfs; LOAD httpfs;")
   gbif_tab <- tbl(con, glue("read_parquet('{gbif_parquet}')"))
@@ -5675,6 +5841,25 @@ server <- function(input, output, session) {
   })
   outputOptions(output, "proposal_ready", suspendWhenHidden = FALSE)
   
+  # ---------------------------------------------------------------------------
+  # Grid resolution
+  # ---------------------------------------------------------------------------
+  # grid_res() is the grid in use. Choosing another one in a dropdown does
+  # nothing by itself: the choice is applied when "Generate Isochrones" or
+  # "Compare" is next pressed (see those handlers). Reactives that score
+  # isochrones call use_grid_res() first: it makes them re-run when the grid in
+  # use changes and sets the option the metric loaders read (iso_grid_res()).
+  grid_res <- reactiveVal("100m")
+  use_grid_res <- function() {
+    options(bas.grid_res = grid_res())
+    grid_res()
+  }
+  # The two dropdowns show the same choice
+  observeEvent(input$grid_res, updateSelectInput(session, "cmp_grid_res", selected = input$grid_res))
+  observeEvent(input$cmp_grid_res, updateSelectInput(session, "grid_res", selected = input$cmp_grid_res))
+  # Compare applies the chosen grid before the comparison is built and scored
+  observeEvent(input$cmp_compare, grid_res(input$cmp_grid_res), priority = 10)
+
   # build_isochrones() lives in the sourced helper and its signature is shared
   # with the comparer tab, so the wait toggle is passed as an option rather than
   # threaded through as another argument.
@@ -5689,6 +5874,9 @@ server <- function(input, output, session) {
     if (length(input$transport_modes) == 0) return()
     if (length(input$iso_times) == 0) return()
     
+    # Apply the grid resolution chosen in the dropdown
+    grid_res(input$grid_res)
+
     leafletProxy("isoMap") |>
       removeControl("ndvi_legend") |>
       clearGroup("Isochrones") |>
@@ -5698,15 +5886,19 @@ server <- function(input, output, session) {
     
     # All isochrone construction lives in build_isochrones() (code/iso_metrics_AUDITED.R)
     # so the comparer tab builds isochrones the exact same way.
-    iso_store$data <- build_isochrones(
-      point                        = pt,
-      modes                        = input$transport_modes,
-      times                        = input$iso_times,
-      transit_hour                 = input$transit_hour,
-      walk_to_stop_min             = input$walk_to_stop_min,
-      walk_from_stop_min           = input$walk_from_stop_min,
-      transit_departure_window_min = input$transit_departure_window_min
-    )
+    # The progress message is sent to the browser before the (slow) Mapbox and
+    # transit routing calls start, so the button press is acknowledged at once.
+    withProgress(message = "Generating isochrones...", detail = "Requesting travel-time areas", value = 0.1, {
+      iso_store$data <- build_isochrones(
+        point                        = pt,
+        modes                        = input$transport_modes,
+        times                        = input$iso_times,
+        transit_hour                 = input$transit_hour,
+        walk_to_stop_min             = input$walk_to_stop_min,
+        walk_from_stop_min           = input$walk_from_stop_min,
+        transit_departure_window_min = input$transit_departure_window_min
+      )
+    })
   })
   
   # ---------------------------------------------------------------------------
@@ -5858,6 +6050,7 @@ server <- function(input, output, session) {
   # Per-isochrone summaries
   # ---------------------------------------------------------------------------
   base_socio_data <- reactive({
+    use_grid_res()
     iso_data <- isochrones_data()
     if (is.null(iso_data) || nrow(iso_data) == 0) return(data.frame())
     
@@ -5962,16 +6155,21 @@ server <- function(input, output, session) {
   # ---------------------------------------------------------------------------
   # Biodiversity Access Index — same-mode × same-time isochrone benchmarks
   # ---------------------------------------------------------------------------
+  # Dimension weights from the weight radar in the BAI box (equal until moved)
+  bai_weights <- reactive(normalize_bai_weights(input$bai_weights))
+
   baseline_biodiversity_access_index <- reactive({
+    use_grid_res()
     base <- base_socio_data()
     if (is.null(base) || nrow(base) == 0) return(base)
-    add_reference_bai(base)
+    add_reference_bai(base, weights = bai_weights())
   })
   
   biodiversity_access_index <- reactive({
+    use_grid_res()
     scenario <- socio_data()
     if (is.null(scenario) || nrow(scenario) == 0) return(scenario)
-    add_reference_bai(scenario)
+    add_reference_bai(scenario, weights = bai_weights())
   })
   
   # Corridor access comparisons use exactly one active Explorer isochrone.
@@ -6378,7 +6576,7 @@ server <- function(input, output, session) {
         sections = paste0(
           report_card_map_section(map_uri, "Map of Isochrone Explorer analysis areas"),
           '<section class="section"><h2>Results</h2>',
-          '<div class="note">Every BAI dimension is shown as a raw value paired with its citywide percentile. BAI score /100 is the seven-axis mean; BAI citywide percentile is a separate rank of that composite score against complete same-mode × same-time reference BAIs.</div>',
+          '<div class="note">Every BAI dimension is shown as a raw value paired with its citywide percentile. BAI score /100 is the weighted mean of the four dimension scores (transit, biodiversity, greenspace, equity); BAI citywide percentile is a separate rank of that composite score against complete same-mode × same-time reference BAIs.</div>',
           report_card_table(report_df),
           '</section>'
         )
@@ -7092,31 +7290,31 @@ server <- function(input, output, session) {
     }
     
     spec <- list(
-      list(group = "ACCESS", color = BAI_GROUP_COLORS[["access"]],
+      list(group = "TRANSIT", color = BAI_GROUP_COLORS[["access"]],
            label = "Transit access", raw = "Transit_Access_Score",
            pct = "pctile_Transit_Access_Score", nref = "nref_Transit_Access_Score",
            fmt = function(x) if (is.finite(x)) paste0(round(x, 2), " stops/km²") else "N/A"),
-      list(group = "ACCESS", color = BAI_GROUP_COLORS[["access"]],
+      list(group = "TRANSIT", color = BAI_GROUP_COLORS[["access"]],
            label = "Muni route access", raw = "Unique_Muni_Routes",
            pct = "pctile_Unique_Muni_Routes", nref = "nref_Unique_Muni_Routes",
            fmt = function(x) if (is.finite(x)) paste0(round(x), " routes") else "N/A"),
-      list(group = "BIODIVERSITY EVIDENCE", color = BAI_GROUP_COLORS[["biodiversity"]],
+      list(group = "BIODIVERSITY", color = BAI_GROUP_COLORS[["biodiversity"]],
            label = "Total species richness", raw = "GBIF_Species",
            pct = "pctile_GBIF_Species", nref = "nref_GBIF_Species",
            fmt = function(x) if (is.finite(x)) paste0(scales::comma(round(x)), " species") else "N/A"),
-      list(group = "BIODIVERSITY EVIDENCE", color = BAI_GROUP_COLORS[["biodiversity"]],
+      list(group = "BIODIVERSITY", color = BAI_GROUP_COLORS[["biodiversity"]],
            label = "GBIF sampling density", raw = "SamplingDensity_km2",
            pct = "pctile_SamplingDensity_km2", nref = "nref_SamplingDensity_km2",
            fmt = function(x) if (is.finite(x)) paste0(round(x, 1), " records/km²") else "N/A"),
-      list(group = "GREEN ENVIRONMENT", color = BAI_GROUP_COLORS[["green_environment"]],
+      list(group = "GREENSPACE", color = BAI_GROUP_COLORS[["green_environment"]],
            label = "Vegetation NDVI", raw = "MeanNDVI",
            pct = "pctile_MeanNDVI", nref = "nref_MeanNDVI",
            fmt = function(x) if (is.finite(x)) format(round(x, 3), nsmall = 3) else "N/A"),
-      list(group = "GREEN ENVIRONMENT", color = BAI_GROUP_COLORS[["green_environment"]],
+      list(group = "GREENSPACE", color = BAI_GROUP_COLORS[["green_environment"]],
            label = "Greenspace cover", raw = "Greenspace_percent",
            pct = "pctile_Greenspace_percent", nref = "nref_Greenspace_percent",
            fmt = function(x) if (is.finite(x)) paste0(round(x, 1), "%") else "N/A"),
-      list(group = "EQUITY CONTEXT", color = BAI_GROUP_COLORS[["equity"]],
+      list(group = "EQUITY", color = BAI_GROUP_COLORS[["equity"]],
            label = "SF EJ context", raw = "SF_EJ_Score",
            pct = "pctile_SF_EJ_Score", nref = "nref_SF_EJ_Score",
            fmt = function(x) if (is.finite(x)) paste0("raw score ", round(x, 1)) else "N/A")
@@ -7201,7 +7399,7 @@ server <- function(input, output, session) {
               style = "font-size:24px; line-height:1.15; font-weight:700;",
               if (is.finite(bai)) paste0(round(100 * bai, 1), "/100") else "N/A"
             ),
-            tags$small("Mean of the seven percentile-standardized dimensions")
+            tags$small("Weighted mean of the four dimension scores")
           ),
           tags$div(
             style = "background:#f3f7fb; border-radius:7px; padding:7px 9px;",
@@ -7212,7 +7410,7 @@ server <- function(input, output, session) {
             ),
             tags$small(
               if (is.finite(n_bai_ref)) {
-                paste0("Compared with ", scales::comma(round(n_bai_ref)), " complete seven-axis reference isochrones")
+                paste0("Compared with ", scales::comma(round(n_bai_ref)), " reference isochrones scored with the same weights")
               } else {
                 "No complete matching BAI reference distribution"
               }
@@ -7234,7 +7432,11 @@ server <- function(input, output, session) {
       tags$div(style = "max-height:380px; overflow-y:auto;", cards),
       tags$small(
         style = "display:block; color:#666; margin-top:7px;",
-        "BAI score and BAI percentile are different quantities. The score is the seven-axis mean; the citywide rank compares that score with complete seven-axis BAIs from the exact same mode × travel-time reference. Each user isochrone is ranked independently."
+        paste0(
+          "Weights used: ",
+          paste0(BAI_DIMENSION_LABELS, " ", round(100 * bai_weights()), "%", collapse = " · "),
+          ". Each dimension score is the mean of its percentile axes. The citywide rank compares the BAI score with reference isochrones of the same mode and travel time, scored with the same weights."
+        )
       )
     )
   })
@@ -8043,18 +8245,18 @@ server <- function(input, output, session) {
     scen_raw <- comparison$scenario_raw
     
     spec <- list(
-      list("ACCESS — Transit access (raw stops/km²)", "raw", "Transit_Access_Score", 1),
-      list("ACCESS — Transit access percentile", "pct", "pctile_Transit_Access_Score", 1),
-      list("ACCESS — Muni routes (raw)", "raw", "Unique_Muni_Routes", 0),
-      list("ACCESS — Muni route percentile", "pct", "pctile_Unique_Muni_Routes", 1),
+      list("TRANSIT — Transit access (raw stops/km²)", "raw", "Transit_Access_Score", 1),
+      list("TRANSIT — Transit access percentile", "pct", "pctile_Transit_Access_Score", 1),
+      list("TRANSIT — Muni routes (raw)", "raw", "Unique_Muni_Routes", 0),
+      list("TRANSIT — Muni route percentile", "pct", "pctile_Unique_Muni_Routes", 1),
       list("BIODIVERSITY — Total species (raw)", "raw", "GBIF_Species", 0),
       list("BIODIVERSITY — Species richness percentile", "pct", "pctile_GBIF_Species", 1),
       list("BIODIVERSITY — Sampling density (raw records/km²)", "raw", "SamplingDensity_km2", 1),
       list("BIODIVERSITY — Sampling-density percentile", "pct", "pctile_SamplingDensity_km2", 1),
-      list("GREEN — Mean NDVI (raw)", "raw", "MeanNDVI", 3),
-      list("GREEN — NDVI percentile", "pct", "pctile_MeanNDVI", 1),
-      list("GREEN — Greenspace cover (raw %)", "raw", "Greenspace_percent", 1),
-      list("GREEN — Greenspace-cover percentile", "pct", "pctile_Greenspace_percent", 1),
+      list("GREENSPACE — Mean NDVI (raw)", "raw", "MeanNDVI", 3),
+      list("GREENSPACE — NDVI percentile", "pct", "pctile_MeanNDVI", 1),
+      list("GREENSPACE — Greenspace cover (raw %)", "raw", "Greenspace_percent", 1),
+      list("GREENSPACE — Greenspace-cover percentile", "pct", "pctile_Greenspace_percent", 1),
       list("EQUITY — SF EJ score (raw)", "raw", "SF_EJ_Score", 1),
       list("EQUITY — Favorable equity-context percentile", "pct", "pctile_SF_EJ_Score", 1),
       list("COMPOSITE — BAI score (/100)", "bai", "BAI", 1),
@@ -8269,6 +8471,128 @@ server <- function(input, output, session) {
       )
   })
   
+  # ---------------------------------------------------------------------------
+  # Species accumulation curves
+  # ---------------------------------------------------------------------------
+  # Uses the same 100 m cell support and GBIF cell lookup as the species counts
+  # above. Returns list(observed, curves):
+  #   observed -- species recorded and cells sampled, per isochrone x group
+  #   curves   -- accumulation curve points, per isochrone x group (absent
+  #               where there are too few records for a curve)
+  accumulation_curves <- reactive({
+    use_grid_res()
+    iso_data <- isochrones_data()
+    if (is.null(iso_data) || nrow(iso_data) == 0) return(NULL)
+    species_cells <- load_iso_species_cell_lookup()
+    if (is.null(species_cells)) return(NULL)
+    
+    iso_modes <- pretty_mode(as.character(iso_data$mode))
+    iso_times <- as.numeric(iso_data$time)
+    
+    observed <- list()
+    curves <- list()
+    n_isos <- nrow(iso_data)
+    withProgress(message = "Computing accumulation curves...", value = 0, {
+      for (i in seq_len(n_isos)) {
+        incProgress(1 / n_isos, detail = paste0(iso_modes[i], " – ", iso_times[i], " min"))
+        
+        # 100 m cells whose centroid falls inside this isochrone
+        cell_ids <- unique(iso_metric_support(iso_data[i, ])$cell_id)
+        
+        observed[[i]] <- iso_accumulation_observed_by_group(species_cells, cell_ids) |>
+          mutate(mode = iso_modes[i], time = iso_times[i])
+        
+        curves_i <- iso_accumulation_curves_by_group(species_cells, cell_ids)
+        if (nrow(curves_i) == 0) next
+        curves[[i]] <- curves_i |>
+          mutate(mode = iso_modes[i], time = iso_times[i])
+      }
+    })
+    list(observed = bind_rows(observed), curves = bind_rows(curves))
+  })
+  
+  output$accumulationCurvesPlot <- renderPlot({
+    result <- accumulation_curves()
+    validate(need(
+      !is.null(result) && nrow(result$curves) > 0,
+      "Too few GBIF records inside these isochrones to draw accumulation curves."
+    ))
+
+    # "100m" -> "100 m", "1km" -> "1 km"
+    grid_label <- sub("(m|km)$", " \\1", use_grid_res())
+
+    plot_iso_accumulation_curves(result$curves, result$observed, grid_label = grid_label)
+  })
+
+  # Sampling completeness and its citywide percentile, one row per isochrone x
+  # taxonomic group. Read straight from the scored metrics table, so the
+  # numbers are the ones every other panel uses.
+  sample_completeness_table <- reactive({
+    metrics <- base_socio_data()
+    if (is.null(metrics) || nrow(metrics) == 0) return(NULL)
+
+    # Completeness (0-1) of each group
+    completeness <- metrics |>
+      transmute(
+        mode          = Mode,
+        time          = Time,
+        `All species` = Completeness_Species,
+        Plants        = Completeness_Plants,
+        Birds         = Completeness_Birds,
+        Mammals       = Completeness_Mammals
+      ) |>
+      tidyr::pivot_longer(
+        c(`All species`, Plants, Birds, Mammals),
+        names_to = "group",
+        values_to = "completeness"
+      )
+
+    # Citywide percentile (0-100) of each group
+    percentiles <- metrics |>
+      transmute(
+        mode          = Mode,
+        time          = Time,
+        `All species` = pctile_Completeness_Species,
+        Plants        = pctile_Completeness_Plants,
+        Birds         = pctile_Completeness_Birds,
+        Mammals       = pctile_Completeness_Mammals
+      ) |>
+      tidyr::pivot_longer(
+        c(`All species`, Plants, Birds, Mammals),
+        names_to = "group",
+        values_to = "percentile"
+      )
+
+    completeness |>
+      left_join(percentiles, by = c("mode", "time", "group"))
+  })
+
+  output$sampleCompletenessPlot <- renderPlot(
+    {
+      completeness <- sample_completeness_table()
+      validate(need(!is.null(completeness), "Generate isochrones to see their sampling completeness."))
+
+      # "100m" -> "100 m", "1km" -> "1 km"
+      grid_label <- sub("(m|km)$", " \\1", use_grid_res())
+
+      # mode_palette is keyed by the short mode names; the two transit modes
+      # carry longer display names (see pretty_mode())
+      mode_colours <- c(
+        mode_palette,
+        "Transit (optimistic)"          = mode_palette[["Transit"]],
+        "Walk + Transit (conservative)" = mode_palette[["Walk-Transit"]]
+      )
+
+      plot_iso_sample_completeness(completeness, mode_colours = mode_colours, grid_label = grid_label)
+    },
+    # One bar row per isochrone
+    height = function() {
+      completeness <- sample_completeness_table()
+      n_isochrones <- if (is.null(completeness)) 1 else nrow(distinct(completeness, mode, time))
+      170 + 38 * n_isochrones
+    }
+  )
+
   output$radarPlot <- renderPlot({
     df <- baseline_biodiversity_access_index()
     if (is.null(df) || nrow(df) == 0) return(NULL)
@@ -8394,17 +8718,29 @@ server <- function(input, output, session) {
   setup_cmp_point("cmp_map_a", "cmp_geocoder_a", cmp_point_a, cmp_color_a)
   setup_cmp_point("cmp_map_b", "cmp_geocoder_b", cmp_point_b, cmp_color_b)
   
-  # Build + score one side. Returns NULL if no isochrone could be built (e.g. a
+  # Building the isochrone of a side (the slow Mapbox / transit request) is
+  # kept apart from scoring it.
+
+  # Build one side's isochrone. Returns NULL if none could be built (e.g. a
   # transit mode with no reachable stops) so the outputs can show a clear note.
-  # Keeps the isochrone sf so it can be drawn back onto the side's map.
-  cmp_score_side <- function(point, mode, time) {
+  cmp_build_side <- function(point, mode, time) {
     iso <- quiet_sf_overlay(
       build_isochrones(point, modes = mode, times = as.numeric(time))
     )
     if (is.null(iso) || nrow(iso) == 0) return(NULL)
-    
+    list(
+      iso   = iso,
+      point = point,
+      label = paste0(pretty_mode(mode), " ", time, " min")
+    )
+  }
+
+  # Score one built side on the selected grid. Keeps the isochrone sf.
+  cmp_score_side <- function(side) {
+    if (is.null(side)) return(NULL)
+    iso <- side$iso
     raw_metrics <- quiet_sf_overlay(
-      compute_iso_metrics(iso, point, gbif_tab)
+      compute_iso_metrics(iso, side$point, gbif_tab)
     )
     
     # Each comparer side contains one isochrone and is scored only against its
@@ -8416,11 +8752,12 @@ server <- function(input, output, session) {
       iso     = iso,
       metrics = metrics,
       bai     = add_reference_bai(metrics),
-      label   = paste0(pretty_mode(mode), " ", time, " min")
+      label   = side$label
     )
   }
   
-  cmp_results <- eventReactive(input$cmp_compare, {
+  # The two isochrones, built only when Compare is pressed
+  cmp_isos <- eventReactive(input$cmp_compare, {
     pa <- cmp_point_a()
     pb <- cmp_point_b()
     
@@ -8441,23 +8778,35 @@ server <- function(input, output, session) {
     }
     
     list(
-      a = cmp_score_side(pa, input$cmp_mode_a, input$cmp_time_a),
-      b = cmp_score_side(pb, input$cmp_mode_b, input$cmp_time_b)
+      a = cmp_build_side(pa, input$cmp_mode_a, input$cmp_time_a),
+      b = cmp_build_side(pb, input$cmp_mode_b, input$cmp_time_b)
     )
   }, ignoreInit = TRUE)
+
+  # Their scores, on the grid in use
+  cmp_results <- reactive({
+    use_grid_res()
+    isos <- cmp_isos()
+    if (is.null(isos)) return(NULL)
+    list(
+      a = cmp_score_side(isos$a),
+      b = cmp_score_side(isos$b)
+    )
+  })
   
   # Flag for the conditionalPanel that reveals the comparison results. FALSE
-  # until Compare has produced a value (cmp_results errors before its first
-  # event, and on validation failure -- both caught here as "not ready").
+  # until Compare has produced a value (cmp_isos, and so cmp_results, errors
+  # before its first event, and on validation failure -- both caught here as
+  # "not ready").
   output$cmp_ready <- reactive({
     tryCatch(!is.null(cmp_results()), error = function(e) FALSE)
   })
   outputOptions(output, "cmp_ready", suspendWhenHidden = FALSE)
   
   # Draw each side's isochrone back onto its picker map, and frame it. Fires only
-  # when Compare produced results (cmp_results is an eventReactive).
-  observeEvent(cmp_results(), {
-    res <- cmp_results()
+  # when Compare built isochrones (cmp_isos is an eventReactive).
+  observeEvent(cmp_isos(), {
+    res <- cmp_isos()
     draw_side_iso <- function(map_id, side, color) {
       proxy <- leafletProxy(map_id) |> clearGroup("cmp_iso")
       if (!is.null(side) && !is.null(side$iso)) {
@@ -8559,20 +8908,20 @@ server <- function(input, output, session) {
     rows <- list(
       c("Reference group used for percentile scoring", get(a, "reference"), get(b, "reference"), "—"),
       
-      c("ACCESS — Transit access (raw stops/km²)", val(get(a,"transit_raw"),2), val(get(b,"transit_raw"),2), delta(get(a,"transit_raw"),get(b,"transit_raw"),2)),
-      c("ACCESS — Transit access percentile", val(get(a,"transit_pct")), val(get(b,"transit_pct")), delta(get(a,"transit_pct"),get(b,"transit_pct"),1," pp")),
-      c("ACCESS — Muni routes (raw)", dint(get(a,"routes_raw")), dint(get(b,"routes_raw")), delta(get(a,"routes_raw"),get(b,"routes_raw"),0)),
-      c("ACCESS — Muni route percentile", val(get(a,"routes_pct")), val(get(b,"routes_pct")), delta(get(a,"routes_pct"),get(b,"routes_pct"),1," pp")),
+      c("TRANSIT — Transit access (raw stops/km²)", val(get(a,"transit_raw"),2), val(get(b,"transit_raw"),2), delta(get(a,"transit_raw"),get(b,"transit_raw"),2)),
+      c("TRANSIT — Transit access percentile", val(get(a,"transit_pct")), val(get(b,"transit_pct")), delta(get(a,"transit_pct"),get(b,"transit_pct"),1," pp")),
+      c("TRANSIT — Muni routes (raw)", dint(get(a,"routes_raw")), dint(get(b,"routes_raw")), delta(get(a,"routes_raw"),get(b,"routes_raw"),0)),
+      c("TRANSIT — Muni route percentile", val(get(a,"routes_pct")), val(get(b,"routes_pct")), delta(get(a,"routes_pct"),get(b,"routes_pct"),1," pp")),
       
       c("BIODIVERSITY — Total species (raw)", dint(get(a,"species_raw")), dint(get(b,"species_raw")), delta(get(a,"species_raw"),get(b,"species_raw"),0)),
       c("BIODIVERSITY — Species richness percentile", val(get(a,"species_pct")), val(get(b,"species_pct")), delta(get(a,"species_pct"),get(b,"species_pct"),1," pp")),
       c("BIODIVERSITY — Sampling density (raw records/km²)", val(get(a,"sampling_raw"),1), val(get(b,"sampling_raw"),1), delta(get(a,"sampling_raw"),get(b,"sampling_raw"),1)),
       c("BIODIVERSITY — Sampling-density percentile", val(get(a,"sampling_pct")), val(get(b,"sampling_pct")), delta(get(a,"sampling_pct"),get(b,"sampling_pct"),1," pp")),
       
-      c("GREEN — Mean NDVI (raw)", val(get(a,"ndvi_raw"),3), val(get(b,"ndvi_raw"),3), delta(get(a,"ndvi_raw"),get(b,"ndvi_raw"),3)),
-      c("GREEN — NDVI percentile", val(get(a,"ndvi_pct")), val(get(b,"ndvi_pct")), delta(get(a,"ndvi_pct"),get(b,"ndvi_pct"),1," pp")),
-      c("GREEN — Greenspace cover (raw %)", val(get(a,"greenspace_raw"),1,"%"), val(get(b,"greenspace_raw"),1,"%"), delta(get(a,"greenspace_raw"),get(b,"greenspace_raw"),1," pp")),
-      c("GREEN — Greenspace-cover percentile", val(get(a,"greenspace_pct")), val(get(b,"greenspace_pct")), delta(get(a,"greenspace_pct"),get(b,"greenspace_pct"),1," pp")),
+      c("GREENSPACE — Mean NDVI (raw)", val(get(a,"ndvi_raw"),3), val(get(b,"ndvi_raw"),3), delta(get(a,"ndvi_raw"),get(b,"ndvi_raw"),3)),
+      c("GREENSPACE — NDVI percentile", val(get(a,"ndvi_pct")), val(get(b,"ndvi_pct")), delta(get(a,"ndvi_pct"),get(b,"ndvi_pct"),1," pp")),
+      c("GREENSPACE — Greenspace cover (raw %)", val(get(a,"greenspace_raw"),1,"%"), val(get(b,"greenspace_raw"),1,"%"), delta(get(a,"greenspace_raw"),get(b,"greenspace_raw"),1," pp")),
+      c("GREENSPACE — Greenspace-cover percentile", val(get(a,"greenspace_pct")), val(get(b,"greenspace_pct")), delta(get(a,"greenspace_pct"),get(b,"greenspace_pct"),1," pp")),
       
       c("EQUITY — SF EJ score (raw; lower burden is better)", val(get(a,"ej_raw")), val(get(b,"ej_raw")), delta(get(a,"ej_raw"),get(b,"ej_raw"))),
       c("EQUITY — Favorable equity-context percentile", val(get(a,"ej_pct")), val(get(b,"ej_pct")), delta(get(a,"ej_pct"),get(b,"ej_pct"),1," pp")),

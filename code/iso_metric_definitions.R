@@ -66,5 +66,17 @@ ISO_REFERENCE_METRICS <- list(
   nearest_stop_m          = list(direction = "lower",  label = "Nearest stop distance"),
   calenviro_ci_score      = list(direction = "lower",  label = "CalEnviroScreen burden"),
   calenviro_traffic_pct   = list(direction = "lower",  label = "Traffic burden percentile"),
-  sf_ej_score             = list(direction = "lower",  label = "SF EJ burden")
+  sf_ej_score             = list(direction = "lower",  label = "SF EJ burden"),
+  # Sample completeness (species recorded / Chao2 species expected), see
+  # sample_completeness() in code/iso_accumulation_curves.R
+  completeness_species    = list(direction = "higher", label = "Sample completeness, all species"),
+  completeness_plants     = list(direction = "higher", label = "Sample completeness, plants"),
+  completeness_birds      = list(direction = "higher", label = "Sample completeness, birds"),
+  completeness_mammals    = list(direction = "higher", label = "Sample completeness, mammals")
 )
+
+# Grid resolutions with a full set of files in outputs/results/
+# (grid_results_<grid>.gpkg, gbif_cell_species_<grid>.rds,
+# muni_route_cells_<grid>.rds, isochrone_basi_<grid>.rds). Each grid is both the
+# set of reference origins and the cells the metrics are counted on.
+ISO_GRID_RESOLUTIONS <- c("100m", "500m", "1km")
